@@ -73,6 +73,14 @@ CAND_A_BASE_CONFIG: Dict[str, object] = {
     'slim_use_shared_emb': False,
     'slim_shared_emb_dim': 64,
     'slim_use_cnn_shared': False,
+    # Stage 8 Layer-5 Fusion & Classifier v2 flags (default 'legacy' preserves 100% parity)
+    'fusion_mode': 'legacy',            # 'legacy' | 'f1_attn' | 'f2_gate' | 'f3_bilinear' | 'f4_dual'
+    'fusion_avail_bias': False,         # Availability bias on 3x3 branch attention matrix
+    'fusion_avail_gate': False,         # Idea 1: View-availability branch + channel gating
+    'fusion_quadratic': False,          # Idea 3: Pairwise Hadamard quadratic branch interaction
+    'fusion_wide_bottleneck': False,    # Idea 5: Widen bottleneck 384 -> 128 -> 64 -> 5
+    'fusion_dual_warm_cold': False,     # Idea 4: Dual warm/cold regime experts + availability gate
+    'ord_exp_weight': 0.0,              # Gentle SmoothL1 expected-rank ordinal regularization
 }
 
 
@@ -200,6 +208,68 @@ SLIM_EXPERIMENTS: Dict[str, Dict[str, object]] = {
         c2_se_mode='original',
         c5_mode='none',
     ),
+    # ------------------------------------------------------------------
+    # Stage 8: Layer-5 Fusion & Classifier v2 Progressive Improvements
+    # (All anchored on `slim_nodec`: vdrop=0.25 + C2 + C5 + nodec)
+    # ------------------------------------------------------------------
+    'F1_true_branch_attn': _make_slim_cfg(
+        'F1_true_branch_attn',
+        'Idea 2: Replace degenerate cross-batch Attention(384) with True 3-Token Branch Attention (B, 3, 128) + availability attention bias',
+        slim_use_decoder=False,
+        rec_con_weight=0.0,
+        rec_add_weight=0.0,
+        fusion_mode='f1_attn',
+        fusion_avail_bias=True,
+        fusion_avail_gate=False,
+        fusion_quadratic=False,
+        fusion_wide_bottleneck=False,
+        fusion_dual_warm_cold=False,
+        ord_exp_weight=0.0,
+    ),
+    'F2_avail_gate': _make_slim_cfg(
+        'F2_avail_gate',
+        'Idea 2 + 1: F1 + View-Availability Branch & Channel Gating (interpretable Warm vs Cold branch weights)',
+        slim_use_decoder=False,
+        rec_con_weight=0.0,
+        rec_add_weight=0.0,
+        fusion_mode='f2_gate',
+        fusion_avail_bias=True,
+        fusion_avail_gate=True,
+        fusion_quadratic=False,
+        fusion_wide_bottleneck=False,
+        fusion_dual_warm_cold=False,
+        ord_exp_weight=0.0,
+    ),
+    'F3_bilinear_wide': _make_slim_cfg(
+        'F3_bilinear_wide',
+        'Idea 2 + 1 + 3 + 5: F2 + Pairwise Hadamard Quadratic Branch Interaction + Widened Bottleneck (384 -> 128 -> 64 -> 5)',
+        slim_use_decoder=False,
+        rec_con_weight=0.0,
+        rec_add_weight=0.0,
+        gp=128,
+        fusion_mode='f3_bilinear',
+        fusion_avail_bias=True,
+        fusion_avail_gate=True,
+        fusion_quadratic=True,
+        fusion_wide_bottleneck=True,
+        fusion_dual_warm_cold=False,
+        ord_exp_weight=0.0,
+    ),
+    'F4_dual_warm_cold_ord': _make_slim_cfg(
+        'F4_dual_warm_cold_ord',
+        'Idea 2 + 1 + 3 + 5 + 4 + OrdExp: F3 + Dual Warm/Cold Regime Experts with Availability Gate + SmoothL1 Expected-Rank Loss (0.05)',
+        slim_use_decoder=False,
+        rec_con_weight=0.0,
+        rec_add_weight=0.0,
+        gp=128,
+        fusion_mode='f4_dual',
+        fusion_avail_bias=True,
+        fusion_avail_gate=True,
+        fusion_quadratic=True,
+        fusion_wide_bottleneck=True,
+        fusion_dual_warm_cold=True,
+        ord_exp_weight=0.05,
+    ),
 }
 
 SLIM_ORDER = [
@@ -221,8 +291,19 @@ FINAL_10FOLD_EXPERIMENTS = [
     'slim_nodec_loo_no_all',
 ]
 
+FUSION_V2_EXPERIMENTS = [
+    'F1_true_branch_attn',
+    'F2_avail_gate',
+    'F3_bilinear_wide',
+    'F4_dual_warm_cold_ord',
+]
+
 ALL_REPORT_ORDER = [
     'slim_nodec',
+    'F1_true_branch_attn',
+    'F2_avail_gate',
+    'F3_bilinear_wide',
+    'F4_dual_warm_cold_ord',
     'cand_A',
     'slim_nodec_addw',
     'slim_all',

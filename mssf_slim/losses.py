@@ -30,6 +30,7 @@ class MSSFSlimCriterion(nn.Module):
         self.kl_weight = float(cfg.get('kl_weight', 0.001)) if self.use_bvi else 0.0
         self.rec_con_weight = float(cfg.get('rec_con_weight', 0.0))
         self.rec_add_weight = float(cfg.get('rec_add_weight', 0.0))
+        self.ord_exp_weight = float(cfg.get('ord_exp_weight', 0.0))
         self.n_drug_views = int(n_drug_views)
         self.n_se_views = int(n_se_views)
 
@@ -72,6 +73,17 @@ class MSSFSlimCriterion(nn.Module):
     ) -> torch.Tensor:
         main_loss = self._ce_with_soft_targets(logits, hard_labels, soft_targets)
         total = main_loss
+
+        if self.ord_exp_weight > 0.0 and self.loss_type == 'ce' and logits.size(-1) == 5:
+            probs = torch.softmax(logits, dim=-1)
+            ranks = torch.arange(logits.size(-1), device=logits.device, dtype=logits.dtype)
+            exp_pred = (probs * ranks).sum(dim=-1)
+            if soft_targets is not None:
+                exp_tgt = (soft_targets.to(logits.dtype) * ranks).sum(dim=-1)
+            else:
+                exp_tgt = hard_labels.to(logits.dtype)
+            ord_loss = F.smooth_l1_loss(exp_pred, exp_tgt, beta=0.5)
+            total = total + self.ord_exp_weight * ord_loss
 
         if self.kl_weight > 0.0 and mu is not None and logvar is not None:
             total = total + self.kl_weight * kl_divergence_loss(mu, logvar)

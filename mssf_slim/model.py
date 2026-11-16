@@ -13,6 +13,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from MSSF_plus.protocol import N_DRUGS, N_SIDES
 from MSSF_plus.views import compute_batch_self_corrected_profiles
@@ -494,11 +495,250 @@ class Classifier(nn.Module):
         return self.classifier(x)
 
 
+class BranchFusionV2(nn.Module):
+    """
+    Stage 8 Layer-5 True Inter-Branch Fusion (`(B, 3, 128)`) replacing the degenerate cross-batch
+    `Attention(384)` block with:
+      - Optional Idea 1 (`use_avail_gate=True`): View-availability-aware branch & channel gating
+        producing interpretable branch weights `w_branch in Simplex(3)` over `[EN-con, EN-add, CrossProd]`
+        plus channel-wise modulation `g_chan in (0, 2)^(3 x 128)`, identity-initialized at step 0.
+      - Idea 2 (`BranchFusionV2` core): Sample-independent 3-token Multi-Head Self-Attention
+        `(B, heads=4, 3, 3)` with learnable branch type embeddings and optional availability
+        attention bias (`use_avail_bias=True`).
+      - Optional Idea 3 (`use_quadratic=True`): Symmetric pairwise Hadamard quadratic branch
+        interactions `[u1*u2, u1*u3, u2*u3]` projected residually back to `384-D`.
+    """
+
+    def __init__(
+        self,
+        branch_dim: int = 128,
+        n_branches: int = 3,
+        heads: int = 4,
+        n_drug_views: int = 11,
+        n_se_views: int = 5,
+        dropout: float = 0.4,
+        use_avail_bias: bool = True,
+        use_avail_gate: bool = False,
+        use_quadratic: bool = False,
+    ):
+        super().__init__()
+        assert branch_dim % heads == 0, f"branch_dim={branch_dim} must be divisible by heads={heads}"
+        self.branch_dim = int(branch_dim)
+        self.n_branches = int(n_branches)
+        self.heads = int(heads)
+        self.head_dim = self.branch_dim // self.heads
+        self.avail_dim = int(n_drug_views + n_se_views)
+        self.out_dim = self.n_branches * self.branch_dim
+
+        self.use_avail_bias = bool(use_avail_bias)
+        self.use_avail_gate = bool(use_avail_gate)
+        self.use_quadratic = bool(use_quadratic)
+
+        if self.use_avail_gate:
+            gate_in_dim = self.avail_dim + self.n_branches
+            gate_hid = 16
+            self.gate_fc1 = nn.Linear(gate_in_dim, gate_hid)
+            self.gate_ln = nn.LayerNorm(gate_hid)
+            self.branch_head = nn.Linear(gate_hid, self.n_branches)
+            self.chan_head = nn.Linear(gate_hid, self.out_dim)
+            # Identity initialization: w_branch = (1/3, 1/3, 1/3), 2*sigmoid(0) = 1.0
+            nn.init.zeros_(self.branch_head.weight)
+            nn.init.zeros_(self.branch_head.bias)
+            nn.init.zeros_(self.chan_head.weight)
+            nn.init.zeros_(self.chan_head.bias)
+        else:
+            self.gate_fc1 = None
+            self.gate_ln = None
+            self.branch_head = None
+            self.chan_head = None
+
+        self.branch_type_emb = nn.Parameter(torch.zeros(1, self.n_branches, self.branch_dim))
+        nn.init.normal_(self.branch_type_emb, mean=0.0, std=0.02)
+
+        self.wq = nn.Linear(self.branch_dim, self.branch_dim, bias=False)
+        self.wk = nn.Linear(self.branch_dim, self.branch_dim, bias=False)
+        self.wv = nn.Linear(self.branch_dim, self.branch_dim, bias=False)
+        self.wo = nn.Linear(self.branch_dim, self.branch_dim, bias=True)
+
+        if self.use_avail_bias:
+            self.avail_bias_proj = nn.Linear(
+                self.avail_dim, self.heads * self.n_branches * self.n_branches
+            )
+            nn.init.zeros_(self.avail_bias_proj.weight)
+            nn.init.zeros_(self.avail_bias_proj.bias)
+        else:
+            self.avail_bias_proj = None
+
+        self.attn_drop = nn.Dropout(min(float(dropout), 0.2))
+        self.ln1 = nn.LayerNorm(self.branch_dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(self.branch_dim, self.branch_dim * 2),
+            nn.GELU(),
+            nn.Dropout(min(float(dropout), 0.3)),
+            nn.Linear(self.branch_dim * 2, self.branch_dim),
+        )
+        self.ln2 = nn.LayerNorm(self.branch_dim)
+
+        if self.use_quadratic:
+            n_pairs = (self.n_branches * (self.n_branches - 1)) // 2  # 3 pairs -> 384-D
+            quad_in_dim = n_pairs * self.branch_dim
+            self.quad_fc1 = nn.Linear(quad_in_dim, self.branch_dim)
+            self.quad_ln = nn.LayerNorm(self.branch_dim)
+            self.quad_drop = nn.Dropout(min(float(dropout), 0.3))
+            self.quad_fc2 = nn.Linear(self.branch_dim, self.out_dim)
+            nn.init.zeros_(self.quad_fc2.weight)
+            nn.init.zeros_(self.quad_fc2.bias)
+        else:
+            self.quad_fc1 = None
+            self.quad_ln = None
+            self.quad_drop = None
+            self.quad_fc2 = None
+
+    def forward(
+        self,
+        f1: torch.Tensor,
+        f2: torch.Tensor,
+        f3: torch.Tensor,
+        d_avail: torch.Tensor,
+        s_avail: torch.Tensor,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+        b = f1.shape[0]
+        tokens = torch.stack((f1, f2, f3), dim=1)  # (B, 3, 128)
+        avail_vec = torch.cat((d_avail, s_avail), dim=1)  # (B, V_d + V_s)
+
+        w_branch: Optional[torch.Tensor] = None
+        if self.use_avail_gate:
+            scale = 1.0 / math.sqrt(float(self.branch_dim))
+            norms = torch.stack(
+                (f1.norm(dim=-1) * scale, f2.norm(dim=-1) * scale, f3.norm(dim=-1) * scale),
+                dim=1,
+            )
+            g_in = torch.cat((avail_vec, norms), dim=1)
+            h_g = F.gelu(self.gate_ln(self.gate_fc1(g_in)))
+            w_branch = torch.softmax(self.branch_head(h_g), dim=-1)  # (B, 3)
+            g_chan = 2.0 * torch.sigmoid(self.chan_head(h_g)).view(b, self.n_branches, self.branch_dim)
+            tokens = tokens * (float(self.n_branches) * w_branch.unsqueeze(-1)) * g_chan
+
+        h = tokens + self.branch_type_emb
+        q = self.wq(h).view(b, self.n_branches, self.heads, self.head_dim).transpose(1, 2)
+        k = self.wk(h).view(b, self.n_branches, self.heads, self.head_dim).transpose(1, 2)
+        v = self.wv(h).view(b, self.n_branches, self.heads, self.head_dim).transpose(1, 2)
+
+        scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(float(self.head_dim))
+        if self.use_avail_bias and self.avail_bias_proj is not None:
+            bias = self.avail_bias_proj(avail_vec).view(b, self.heads, self.n_branches, self.n_branches)
+            scores = scores + bias
+
+        attn = torch.softmax(scores, dim=-1)  # (B, 4, 3, 3)
+        ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(b, self.n_branches, self.branch_dim)
+        ctx = self.wo(ctx)
+
+        x = self.ln1(tokens + self.attn_drop(ctx))
+        u = self.ln2(x + self.ffn(x))  # (B, 3, 128)
+        flat_u = u.reshape(b, self.out_dim)
+
+        if self.use_quadratic and self.quad_fc1 is not None:
+            u1, u2, u3 = u[:, 0, :], u[:, 1, :], u[:, 2, :]
+            p_cat = torch.cat((u1 * u2, u1 * u3, u2 * u3), dim=1)
+            quad_delta = self.quad_fc2(self.quad_drop(F.gelu(self.quad_ln(self.quad_fc1(p_cat)))))
+            out = flat_u + quad_delta
+        else:
+            out = flat_u
+
+        return out, w_branch, attn
+
+
+class DualWarmColdProjector(nn.Module):
+    """
+    Idea 4: Shared Trunk + Dual Warm/Cold Regime Experts routed by an availability-anchored soft gate:
+        z = LN(z_shared(x) + alpha_warm * E_warm(x) + (1 - alpha_warm) * E_cold(x))
+    Ensures 100% of samples train `z_shared` (preventing cold-expert data starvation) while allowing
+    `E_warm` and `E_cold` to specialize on profile-rich (`D9, D10` present) vs profile-missing pairs.
+    """
+
+    def __init__(
+        self,
+        in_dim: int = 384,
+        out_dim: int = 128,
+        hidden_dim: int = 256,
+        n_drug_views: int = 11,
+        n_se_views: int = 5,
+        profile_drug_indices: Optional[List[int]] = None,
+        dropout: float = 0.3,
+    ):
+        super().__init__()
+        self.in_dim = int(in_dim)
+        self.out_dim = int(out_dim)
+        self.avail_dim = int(n_drug_views + n_se_views)
+        self.profile_drug_indices = list(profile_drug_indices or [8, 9])
+        eff_drop = min(float(dropout), 0.3)
+
+        self.shared_proj = nn.Sequential(
+            nn.Linear(self.in_dim, self.out_dim),
+            nn.LayerNorm(self.out_dim),
+            nn.LeakyReLU(0.01),
+            nn.Dropout(eff_drop),
+        )
+        self.warm_expert = nn.Sequential(
+            nn.Linear(self.in_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Dropout(eff_drop),
+            nn.Linear(hidden_dim, self.out_dim),
+        )
+        self.cold_expert = nn.Sequential(
+            nn.Linear(self.in_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Dropout(eff_drop),
+            nn.Linear(hidden_dim, self.out_dim),
+        )
+        nn.init.normal_(self.warm_expert[-1].weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.warm_expert[-1].bias)
+        nn.init.normal_(self.cold_expert[-1].weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.cold_expert[-1].bias)
+
+        self.anchor_scale = nn.Parameter(torch.tensor(2.0, dtype=torch.float32))
+        self.regime_mlp = nn.Sequential(
+            nn.Linear(self.avail_dim + 1, 16),
+            nn.GELU(),
+            nn.Linear(16, 1),
+        )
+        nn.init.zeros_(self.regime_mlp[-1].weight)
+        nn.init.zeros_(self.regime_mlp[-1].bias)
+
+        self.out_ln = nn.LayerNorm(self.out_dim)
+
+    def forward(
+        self,
+        features: torch.Tensor,
+        d_avail: torch.Tensor,
+        s_avail: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        valid_prof = [idx for idx in self.profile_drug_indices if 0 <= idx < d_avail.shape[1]]
+        if valid_prof:
+            a_prof = d_avail[:, valid_prof].mean(dim=1, keepdim=True)  # (B, 1) in [0, 1]
+        else:
+            a_prof = features.new_ones((features.shape[0], 1))
+
+        x_rms = features.norm(dim=-1, keepdim=True) / math.sqrt(float(self.in_dim))
+        reg_in = torch.cat((d_avail, s_avail, x_rms), dim=1)
+        gate_logit = self.anchor_scale * (2.0 * a_prof - 1.0) + self.regime_mlp(reg_in)
+        alpha_warm = torch.sigmoid(gate_logit)  # (B, 1)
+
+        z_shared = self.shared_proj(features)
+        e_warm = self.warm_expert(features)
+        e_cold = self.cold_expert(features)
+        z = self.out_ln(z_shared + alpha_warm * e_warm + (1.0 - alpha_warm) * e_cold)
+        return z, alpha_warm
+
+
 class MSSFSlimModel(nn.Module):
     """
-    Stage 5 model class supporting `cand_A`, `slim_nodec`, `slim_nodec_addw`, `slim_all`, and `slim_all_cnnshared`.
-    When configured with `cand_A` flags, submodule instantiation order and RNG calls are 100% identical to
-    `MSSFPlusModel` under `cand_A`.
+    Stage 5–8 model class supporting `cand_A`, `slim_nodec`, `slim_nodec_addw`, `slim_all`,
+    `slim_all_cnnshared`, and Layer-5 Fusion v2 (`F1_true_branch_attn` .. `F4_dual_warm_cold_ord`).
+    When `fusion_mode == 'legacy'` (default), submodule instantiation order and RNG calls are 100%
+    identical to Stage 5–7 `MSSFSlimModel` / `MSSFPlusModel`.
     """
 
     def __init__(
@@ -538,6 +778,14 @@ class MSSFSlimModel(nn.Module):
         self.slim_use_shared_emb = bool(cfg.get('slim_use_shared_emb', False))
         self.slim_shared_emb_dim = int(cfg.get('slim_shared_emb_dim', 64))
         self.slim_use_cnn_shared = bool(cfg.get('slim_use_cnn_shared', False))
+
+        # Layer-5 Fusion & Classifier v2 flags (default 'legacy' preserves 100% RNG parity)
+        self.fusion_mode = str(cfg.get('fusion_mode', 'legacy'))
+        self.fusion_avail_bias = bool(cfg.get('fusion_avail_bias', False))
+        self.fusion_avail_gate = bool(cfg.get('fusion_avail_gate', False))
+        self.fusion_quadratic = bool(cfg.get('fusion_quadratic', False))
+        self.fusion_wide_bottleneck = bool(cfg.get('fusion_wide_bottleneck', False))
+        self.fusion_dual_warm_cold = bool(cfg.get('fusion_dual_warm_cold', False))
 
         if self.profile_self_correction and drug_side_train is not None:
             y_np = np.asarray(drug_side_train, dtype=np.float32)
@@ -618,17 +866,56 @@ class MSSFSlimModel(nn.Module):
             input_channel=self.feature_nums,
             use_factored=self.use_factored_crossprod,
         )
-        self.attention = Attention(inputdim=128 * 3, heads=4)
-        if self.use_bvi:
-            self.gaussian_parametrizer = GaussianParametrizer(feature_dim=128 * 3, latent_dim=gp_dim)
-            self.det_projector = None
+
+        if self.fusion_mode == 'legacy':
+            self.attention = Attention(inputdim=128 * 3, heads=4)
+            if self.use_bvi:
+                self.gaussian_parametrizer = GaussianParametrizer(feature_dim=128 * 3, latent_dim=gp_dim)
+                self.det_projector = None
+            else:
+                self.gaussian_parametrizer = None
+                self.det_projector = nn.Sequential(
+                    nn.Linear(128 * 3, gp_dim),
+                    nn.Dropout(dropout),
+                )
+            self.classifier = Classifier(latent_dim=gp_dim, classes=out_classes, dropout=dropout)
         else:
-            self.gaussian_parametrizer = None
-            self.det_projector = nn.Sequential(
-                nn.Linear(128 * 3, gp_dim),
-                nn.Dropout(dropout),
+            self.attention = BranchFusionV2(
+                branch_dim=128,
+                n_branches=3,
+                heads=4,
+                n_drug_views=self.n_drug_views,
+                n_se_views=self.n_se_views,
+                dropout=dropout,
+                use_avail_bias=self.fusion_avail_bias,
+                use_avail_gate=self.fusion_avail_gate,
+                use_quadratic=self.fusion_quadratic,
             )
-        self.classifier = Classifier(latent_dim=gp_dim, classes=out_classes, dropout=dropout)
+            self.gaussian_parametrizer = None
+            if self.fusion_dual_warm_cold:
+                self.det_projector = DualWarmColdProjector(
+                    in_dim=128 * 3,
+                    out_dim=gp_dim,
+                    hidden_dim=256,
+                    n_drug_views=self.n_drug_views,
+                    n_se_views=self.n_se_views,
+                    profile_drug_indices=self.profile_drug_view_indices or [8, 9],
+                    dropout=min(dropout, 0.3),
+                )
+            elif self.fusion_wide_bottleneck:
+                self.det_projector = nn.Sequential(
+                    nn.Linear(128 * 3, gp_dim),
+                    nn.LayerNorm(gp_dim),
+                    nn.LeakyReLU(0.01),
+                    nn.Dropout(min(dropout, 0.3)),
+                )
+            else:
+                self.det_projector = nn.Sequential(
+                    nn.Linear(128 * 3, gp_dim),
+                    nn.Dropout(dropout),
+                )
+            cls_drop = min(dropout, 0.25) if self.fusion_wide_bottleneck else dropout
+            self.classifier = Classifier(latent_dim=gp_dim, classes=out_classes, dropout=cls_drop)
 
     def reparameterize(self, mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
         if self.training:
@@ -751,22 +1038,13 @@ class MSSFSlimModel(nn.Module):
 
         return drugs, sides, d_avail, s_avail
 
-    def forward(
+    def _encode_branches_and_fuse(
         self,
-        drugs: torch.Tensor,
-        sides: torch.Tensor,
-        drug_avail: Optional[torch.Tensor] = None,
-        se_avail: Optional[torch.Tensor] = None,
-        fallback_d9: Optional[torch.Tensor] = None,
-        fallback_d10: Optional[torch.Tensor] = None,
-        drug_idx: Optional[torch.Tensor] = None,
-        se_idx: Optional[torch.Tensor] = None,
+        mod_drugs: torch.Tensor,
+        mod_sides: torch.Tensor,
+        d_avail: torch.Tensor,
+        s_avail: torch.Tensor,
     ):
-        mod_drugs, mod_sides, d_avail, s_avail = self._apply_c1_input_processing(
-            drugs, sides, drug_avail, se_avail, fallback_d9, fallback_d10,
-            drug_idx=drug_idx, se_idx=se_idx,
-        )
-
         if self.sharedViewEmbed is not None:
             e_d, e_s = self.sharedViewEmbed(mod_drugs, mod_sides)
         else:
@@ -783,19 +1061,90 @@ class MSSFSlimModel(nn.Module):
         )
         feature3 = self.crossProduction(prep_drugs, prep_sides)
 
-        features = torch.cat((feature1, feature2, feature3), dim=1)
-        features = self.attention(features)
+        if self.fusion_mode == 'legacy':
+            features = torch.cat((feature1, feature2, feature3), dim=1)
+            features = self.attention(features)
+            w_branch, attn_map = None, None
+        else:
+            features, w_branch, attn_map = self.attention(
+                feature1, feature2, feature3, d_avail, s_avail
+            )
 
+        alpha_warm = None
         if self.use_bvi:
             mu, logvar = self.gaussian_parametrizer(features)
             latent_features = self.reparameterize(mu, logvar)
+        elif self.fusion_mode != 'legacy' and self.fusion_dual_warm_cold:
+            latent_features, alpha_warm = self.det_projector(features, d_avail, s_avail)
+            mu = latent_features
+            logvar = torch.zeros_like(latent_features)
         else:
             latent_features = self.det_projector(features)
             mu = latent_features
             logvar = torch.zeros_like(latent_features)
 
         logits = self.classifier(latent_features)
+        return logits, rec_con, rec_add, mu, logvar, w_branch, attn_map, alpha_warm
+
+    def forward(
+        self,
+        drugs: torch.Tensor,
+        sides: torch.Tensor,
+        drug_avail: Optional[torch.Tensor] = None,
+        se_avail: Optional[torch.Tensor] = None,
+        fallback_d9: Optional[torch.Tensor] = None,
+        fallback_d10: Optional[torch.Tensor] = None,
+        drug_idx: Optional[torch.Tensor] = None,
+        se_idx: Optional[torch.Tensor] = None,
+    ):
+        mod_drugs, mod_sides, d_avail, s_avail = self._apply_c1_input_processing(
+            drugs, sides, drug_avail, se_avail, fallback_d9, fallback_d10,
+            drug_idx=drug_idx, se_idx=se_idx,
+        )
+        logits, rec_con, rec_add, mu, logvar, _, _, _ = self._encode_branches_and_fuse(
+            mod_drugs, mod_sides, d_avail, s_avail
+        )
         return logits, rec_con, rec_add, mu, logvar, mod_drugs, mod_sides, None
+
+    @torch.no_grad()
+    def extract_batch_fusion_diagnostics(
+        self,
+        drugs: torch.Tensor,
+        sides: torch.Tensor,
+        drug_avail: torch.Tensor,
+        se_avail: torch.Tensor,
+        force_cold_profile: bool = False,
+    ) -> Dict[str, Optional[torch.Tensor]]:
+        """
+        Extract branch gate weights `(B, 3)`, 3x3 branch attention `(B, 4, 3, 3)`, and dual-expert
+        `alpha_warm (B, 1)` in `eval()` mode, optionally masking `D9, D10 = 0` (`force_cold_profile=True`)
+        to measure Warm -> Cold shift on identical drug-SE pairs for paper interpretability.
+        """
+        was_training = self.training
+        self.eval()
+        b = drugs.shape[0]
+        mod_drugs = drugs.clone()
+        d_av = drug_avail.clone()
+        s_av = se_avail.clone()
+        if force_cold_profile and len(self.profile_drug_view_indices) == 2:
+            idx9, idx10 = self.profile_drug_view_indices[0], self.profile_drug_view_indices[1]
+            drugs_3d = mod_drugs.view(b, self.n_drug_views, N_DRUGS).clone()
+            drugs_3d[:, idx9, :] = 0.0
+            drugs_3d[:, idx10, :] = 0.0
+            mod_drugs = drugs_3d.reshape(b, self.n_drug_views * N_DRUGS)
+            d_av[:, idx9] = 0.0
+            d_av[:, idx10] = 0.0
+
+        _, _, _, _, _, w_branch, attn_map, alpha_warm = self._encode_branches_and_fuse(
+            mod_drugs, sides, d_av, s_av
+        )
+        if was_training:
+            self.train()
+        return {
+            'w_branch': w_branch,
+            'attn_map': attn_map,
+            'alpha_warm': alpha_warm,
+        }
 
 
 def get_named_children_param_breakdown(model: nn.Module) -> Dict[str, int]:

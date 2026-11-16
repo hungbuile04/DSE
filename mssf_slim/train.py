@@ -143,6 +143,64 @@ def compute_empirical_add_weights_on_loader(
     }
 
 
+@torch.no_grad()
+def compute_fusion_gate_diagnostics_on_loader(
+    model: MSSFSlimModel,
+    eval_loader: torch.utils.data.DataLoader,
+    train_eval_loader: torch.utils.data.DataLoader,
+    device: torch.device,
+) -> Optional[Dict[str, object]]:
+    """
+    Extract interpretable Layer-5 Fusion v2 diagnostics (branch gate weights over
+    `[EN-con, EN-add, CrossProd]`, head-averaged 3x3 inter-branch attention matrix, and
+    dual-regime `alpha_warm`) across Warm-Start vs Cold-Start regimes.
+    """
+    if getattr(model, 'fusion_mode', 'legacy') == 'legacy':
+        return None
+
+    model.eval()
+
+    def _collect(loader, force_cold: bool = False, max_batches: Optional[int] = None):
+        wb_list, att_list, aw_list = [], [], []
+        for b_idx, batch in enumerate(loader):
+            if max_batches is not None and b_idx >= max_batches:
+                break
+            drugs = batch['drug_feat'].to(device)
+            sides = batch['se_feat'].to(device)
+            d_avail = batch['drug_avail'].to(device)
+            s_avail = batch['se_avail'].to(device)
+            diag = model.extract_batch_fusion_diagnostics(
+                drugs, sides, d_avail, s_avail, force_cold_profile=force_cold
+            )
+            if diag['w_branch'] is not None:
+                wb_list.append(diag['w_branch'].detach().cpu())
+            if diag['attn_map'] is not None:
+                att_list.append(diag['attn_map'].detach().cpu())
+            if diag['alpha_warm'] is not None:
+                aw_list.append(diag['alpha_warm'].detach().cpu())
+
+        res: Dict[str, object] = {}
+        if wb_list:
+            wb_all = torch.cat(wb_list, dim=0).numpy().astype(np.float64)
+            res['branch_weights_mean'] = [float(x) for x in wb_all.mean(axis=0)]
+            res['branch_weights_std'] = [float(x) for x in wb_all.std(axis=0)]
+        if att_list:
+            att_all = torch.cat(att_list, dim=0).mean(dim=(0, 1)).numpy().astype(np.float64)  # (3, 3)
+            res['attn_3x3_mean'] = [[float(v) for v in row] for row in att_all]
+        if aw_list:
+            aw_all = torch.cat(aw_list, dim=0).numpy().astype(np.float64)
+            res['alpha_warm_mean'] = float(aw_all.mean())
+            res['alpha_warm_std'] = float(aw_all.std())
+        return res
+
+    return {
+        'branch_names': ['EN-con', 'EN-add', 'CrossProd'],
+        'eval_observed': _collect(eval_loader, force_cold=False),
+        'train_warm_regime': _collect(train_eval_loader, force_cold=False, max_batches=8),
+        'train_counterfactual_cold_regime': _collect(train_eval_loader, force_cold=True, max_batches=8),
+    }
+
+
 _FOLD_PREP_CACHE: Dict[tuple, tuple] = {}
 
 
@@ -388,6 +446,13 @@ def run_single_fold(
         add_weights_info['drug_view_names'] = list(fold_views.drug_view_names)
         add_weights_info['se_view_names'] = list(fold_views.se_view_names)
 
+    fusion_diag_info = compute_fusion_gate_diagnostics_on_loader(
+        model=model,
+        eval_loader=test_loader if eval_test else valsel_loader,
+        train_eval_loader=train_eval_loader,
+        device=device,
+    )
+
     # C4 calibrated on val_calib -> evaluated on val_select
     c4_alpha = float(cfg.get('c4_alpha', 0.10))
     valsel_conformal = evaluate_all_conformal_methods(
@@ -479,6 +544,7 @@ def run_single_fold(
         'named_children_params': param_breakdown,
         'model_repr': model_repr,
         'add_weights': add_weights_info,
+        'fusion_diagnostics': fusion_diag_info,
         'peak_gpu_mb': float(peak_gpu_mb),
         'prep_elapsed_seconds': float(prep_elapsed),
         'train_eval_elapsed_seconds': float(train_eval_elapsed),
