@@ -531,11 +531,212 @@ def main():
             )
         lines.append("")
 
+    # -------------------------------------------------------------------------
+    # ITEM 9 (Group 2.3): Mondrian (Class-Conditional) Conformal on Split B & A
+    # -------------------------------------------------------------------------
+    lines.append("## Item 9 (Group 2.3). Mondrian (Class-Conditional) Conformal Prediction for `MARA-DSE` (`F1`, $\\alpha=0.10$)\n")
+
+    def _eval_mondrian_fold(vcal_p: np.ndarray, vcal_y0: np.ndarray, test_p: np.ndarray, test_y0: np.ndarray, alpha: float = 0.10):
+        n_cals = []
+        q_hats = []
+        for c in range(5):
+            mask_c = (vcal_y0 == c)
+            n_c = int(mask_c.sum())
+            n_cals.append(n_c)
+            if n_c == 0:
+                q_hats.append(1.0)
+            else:
+                scores_c = 1.0 - vcal_p[mask_c, c]
+                level = min(1.0, np.ceil((n_c + 1) * (1.0 - alpha)) / float(n_c))
+                q_hats.append(float(np.quantile(scores_c, level, method='higher')))
+
+        n_test = len(test_y0)
+        # Raw Mondrian LAC sets: {c : 1 - p_c <= q_hat[c]}
+        in_set = (1.0 - test_p) <= np.array(q_hats)[None, :]  # (N, 5)
+        # Ensure non-empty by falling back to argmax mode if needed
+        empty_rows = ~in_set.any(axis=1)
+        if np.any(empty_rows):
+            modes = np.argmax(test_p[empty_rows], axis=1)
+            in_set[empty_rows, modes] = True
+
+        # Contiguous Mondrian Ordinal_LAC hull: [min(S), max(S)]
+        in_hull = np.zeros_like(in_set, dtype=bool)
+        for i in range(n_test):
+            idxs = np.where(in_set[i])[0]
+            in_hull[i, idxs[0]:idxs[-1] + 1] = True
+
+        def _summarize_sets(mask_mat: np.ndarray):
+            cov_all = float(mask_mat[np.arange(n_test), test_y0].mean())
+            sizes = mask_mat.sum(axis=1)
+            avg_sz = float(sizes.mean())
+            sgl = float((sizes == 1).mean())
+            # Contiguity check
+            contig = []
+            for i in range(n_test):
+                idxs = np.where(mask_mat[i])[0]
+                contig.append(int((idxs[-1] - idxs[0] + 1) == len(idxs)))
+            cov_cls = []
+            for c in range(5):
+                mc = (test_y0 == c)
+                cov_cls.append(float(mask_mat[mc, c].mean()) if mc.any() else float('nan'))
+            return cov_all, avg_sz, sgl, float(np.mean(contig)), cov_cls
+
+        return n_cals, q_hats, _summarize_sets(in_set), _summarize_sets(in_hull)
+
+    for sp in args.splits:
+        f1_rec = collected[sp].get('F1_true_branch_attn')
+        if not f1_rec:
+            continue
+        mdir = f1_rec['mdir']
+        ncal_per_fold = []
+        raw_res, hull_res = [], []
+        for k in args.folds:
+            vcal_lbl = os.path.join(mdir, f'fold_{k}_valcal_labels.npy')
+            vcal_prb = os.path.join(mdir, f'fold_{k}_valcal_probs.npy')
+            loaded = _load_test_fold_arrays(mdir, k)
+            if loaded is None or not (_is_valid_npy_file(vcal_lbl) and _is_valid_npy_file(vcal_prb)):
+                continue
+            yt, _, prb, _ = loaded
+            if prb is None:
+                continue
+            vc_raw = np.load(vcal_lbl).flatten()
+            vc_y0 = (vc_raw - 1).astype(int) if vc_raw.min() >= 1 else vc_raw.astype(int)
+            vp = np.load(vcal_prb).astype(np.float32)
+            nc, _, r_m, h_m = _eval_mondrian_fold(vp, vc_y0, prb, yt, alpha=0.10)
+            ncal_per_fold.append((k, nc))
+            raw_res.append(r_m)
+            hull_res.append(h_m)
+
+        if ncal_per_fold:
+            c0_counts = [x[1][0] for x in ncal_per_fold]
+            lines.append(f"### 9.{sp}. Split {sp} — Calibration Sample Counts $n_{{\\text{{cal}}}}(c_0)$ & Mondrian Conformal Results\n")
+            lines.append(
+                f"- **Per-fold $n_{{\\text{{cal}}}}(c_0)$**: `{c0_counts}` "
+                f"(Mean = `{np.mean(c0_counts):.1f} ± {np.std(c0_counts):.1f}`, Min = `{min(c0_counts)}`, Max = `{max(c0_counts)}`)\n"
+            )
+            lines.append("| Method (`MARA-DSE` / `F1`, $\\alpha=0.10$) | Pair Coverage | Avg Set Size | Singleton | Contiguity | `Cov_c0` | `Cov_c1` | `Cov_c2` | `Cov_c3` | `Cov_c4` |")
+            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+            for label, res_list in [('Mondrian `LAC`', raw_res), ('Mondrian `Ordinal_LAC` (Hull)', hull_res)]:
+                pc = np.array([x[0] for x in res_list])
+                sz = np.array([x[1] for x in res_list])
+                sg = np.array([x[2] for x in res_list])
+                cg = np.array([x[3] for x in res_list])
+                c_cols = []
+                for c in range(5):
+                    arr = np.array([x[4][c] for x in res_list if not np.isnan(x[4][c])])
+                    c_cols.append(f"{arr.mean():.4f} ± {arr.std():.4f}" if len(arr) else "—")
+                lines.append(
+                    f"| {label} | {pc.mean():.4f} ± {pc.std():.4f} | **{sz.mean():.4f} ± {sz.std():.4f}** | "
+                    f"{sg.mean():.4f} | {cg.mean():.4f} | " + " | ".join(c_cols) + " |"
+                )
+            lines.append("")
+
+    # -------------------------------------------------------------------------
+    # ITEM 10 (Group 2.4): Clinical Case Study on 5 Held-Out Cold-Start Drugs (Split B)
+    # -------------------------------------------------------------------------
+    lines.append("## Item 10 (Group 2.4). Clinical Case Study — 5 Held-Out Cold-Start Drugs (`Split B test`, `MARA-DSE` / `F1`)\n")
+    f1_b = collected.get('B', {}).get('F1_true_branch_attn')
+    if f1_b is not None:
+        import csv
+        import scipy.io
+        drug_names = []
+        csv_path = os.path.join(REPO_DIR, 'shared_data', 'drug_SMILES_750.csv')
+        if os.path.isfile(csv_path):
+            with open(csv_path, 'r', encoding='utf-8') as cf:
+                for row in csv.reader(cf):
+                    if row:
+                        drug_names.append(row[0].strip())
+        se_names = []
+        mat_path = os.path.join(REPO_DIR, 'shared_data', 'side_effect_label_750.mat')
+        if os.path.isfile(mat_path):
+            mat_d = scipy.io.loadmat(mat_path)
+            raw_se = mat_d.get('side_effect')
+            if raw_se is not None:
+                for item in raw_se.flatten():
+                    se_names.append(str(item[0]) if isinstance(item, np.ndarray) and item.size > 0 else str(item))
+
+        # Calibrate Ordinal_LAC quantile per fold and extract 5 diverse cold-start drugs
+        mdir = f1_b['mdir']
+        case_rows = []
+        picked_drugs = set()
+        for k in args.folds:
+            if len(picked_drugs) >= 5:
+                break
+            vcal_lbl = os.path.join(mdir, f'fold_{k}_valcal_labels.npy')
+            vcal_prb = os.path.join(mdir, f'fold_{k}_valcal_probs.npy')
+            loaded = _load_test_fold_arrays(mdir, k)
+            if loaded is None or not (_is_valid_npy_file(vcal_lbl) and _is_valid_npy_file(vcal_prb)):
+                continue
+            yt, yp, prb, _ = loaded
+            if prb is None:
+                continue
+            vc_raw = np.load(vcal_lbl).flatten()
+            vc_y0 = (vc_raw - 1).astype(int) if vc_raw.min() >= 1 else vc_raw.astype(int)
+            vp = np.load(vcal_prb).astype(np.float32)
+
+            # Compute Ordinal_LAC quantile (alpha=0.10) on val_calib
+            n_cal = len(vc_y0)
+            cal_scores = 1.0 - vp[np.arange(n_cal), vc_y0]
+            q_level = min(1.0, np.ceil((n_cal + 1) * 0.90) / float(n_cal))
+            q_hat = float(np.quantile(cal_scores, q_level, method='higher'))
+
+            fold_split = load_fold_data(k, 'B')
+            test_pairs = fold_split.test
+            if len(test_pairs) != len(yt):
+                continue
+
+            # Pick 1 cold-start drug in this fold that has pairs across >= 4 distinct frequency classes
+            d_ids = test_pairs[:, 0].astype(int)
+            s_ids = test_pairs[:, 1].astype(int)
+            for d_id in np.unique(d_ids):
+                if int(d_id) in picked_drugs:
+                    continue
+                idxs = np.where(d_ids == d_id)[0]
+                if len(np.unique(yt[idxs])) < 4 or len(idxs) < 15:
+                    continue
+                picked_drugs.add(int(d_id))
+                d_name = drug_names[int(d_id)] if int(d_id) < len(drug_names) else f'Drug_{d_id}'
+                # Select up to 4 representative pairs across classes [0, 1, 3, 4] (or available)
+                for target_c in [0, 1, 3, 4]:
+                    c_idxs = [ii for ii in idxs if yt[ii] == target_c]
+                    if not c_idxs:
+                        continue
+                    # Pick the highest-confidence example for interpretability
+                    best_i = max(c_idxs, key=lambda ii: float(prb[ii, yp[ii]]))
+                    p_vec = prb[best_i]
+                    # Greedy contiguous expansion from mode until score <= q_hat
+                    mode = int(np.argmax(p_vec))
+                    lo, hi = mode, mode
+                    while (1.0 - p_vec[lo:hi + 1].sum()) > q_hat and (lo > 0 or hi < 4):
+                        left_p = p_vec[lo - 1] if lo > 0 else -1.0
+                        right_p = p_vec[hi + 1] if hi < 4 else -1.0
+                        if left_p >= right_p:
+                            lo -= 1
+                        else:
+                            hi += 1
+                    se_id = int(s_ids[best_i])
+                    se_name = se_names[se_id] if se_id < len(se_names) else f'SE_{se_id}'
+                    true_1_5 = int(yt[best_i]) + 1
+                    pred_1_5 = int(yp[best_i]) + 1
+                    covered = (lo + 1) <= true_1_5 <= (hi + 1)
+                    case_rows.append((
+                        k, d_name, se_name, true_1_5, pred_1_5,
+                        f"[{lo + 1}, {hi + 1}]", float(p_vec[mode]), "Yes" if covered else "No"
+                    ))
+                break
+
+        if case_rows:
+            lines.append("| Fold | Cold-Start Drug | Side Effect | True SIDER (1–5) | `MARA-DSE` $\\hat{y}$ | 90% Contiguous $[L, U]$ | $p(\\hat{y})$ | Covered? |")
+            lines.append("|---:|---|---|---:|---:|---|---:|:---:|")
+            for r in case_rows:
+                lines.append(f"| {r[0]} | `{r[1]}` | `{r[2]}` | {r[3]} | {r[4]} | `{r[5]}` | {r[6]:.3f} | {r[7]} |")
+            lines.append("")
+
     os.makedirs(os.path.dirname(args.out_md), exist_ok=True)
     report = "\n".join(lines)
     with open(args.out_md, 'w', encoding='utf-8') as f:
         f.write(report)
-    print(f"[DONE] Saved BMC Group-1 supplement to: {args.out_md} ({len(report):,} bytes)")
+    print(f"[DONE] Saved BMC Group-1 + Group-2 supplement to: {args.out_md} ({len(report):,} bytes)")
 
 
 if __name__ == '__main__':
