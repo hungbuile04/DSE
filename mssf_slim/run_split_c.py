@@ -209,16 +209,17 @@ def train_one_split_c_fold(
                 fallback_d9=fb_d9, fallback_d10=fb_d10,
                 drug_idx=d_idx, se_idx=s_idx,
             )
-            loss, _ = criterion(
+            loss = criterion(
                 logits=logits,
-                targets=y_lbl,
-                soft_targets=y_soft,
                 rec_con=rec_con,
                 rec_add=rec_add,
-                raw_con=None,
-                raw_add=None,
+                batch_drug=drugs,
+                batch_side=sides,
+                hard_labels=y_lbl,
+                soft_targets=y_soft,
                 mu=mu,
                 logvar=logvar,
+                epoch=epoch,
             )
             loss.backward()
             optimizer.step()
@@ -362,11 +363,18 @@ def main():
     f1_plus = np.array([r['test_metrics']['MacroF1'] for r in results['MARA_DSE_plus_S5']])
     f1_no = np.array([r['test_metrics']['MacroF1'] for r in results['MARA_DSE_no_S5']])
     diffs = f1_plus - f1_no
-    p_w = _paired_wilcoxon_p(f1_plus, f1_no)
-    wtl = _win_tie_loss_str(f1_plus, f1_no)
+    p_w = _paired_wilcoxon_p(diffs.tolist())
+    if p_w is None and len(diffs) >= 2 and not np.allclose(diffs, 0.0):
+        from scipy import stats as _sp_stats
+        try:
+            p_w = float(_sp_stats.wilcoxon(diffs).pvalue)
+        except Exception:
+            p_w = None
+    wtl = _win_tie_loss_str(f1_no.tolist(), f1_plus.tolist())
+    p_str = f"`{p_w:.4f}`" if p_w is not None else "N/A"
     lines.append("## 2. Paired Gain of MedDRA `S5` (`MARA_DSE_plus_S5` vs `MARA_DSE_no_S5`)\n")
     lines.append(f"- **Paired $\\Delta$ Macro-F1**: `{diffs.mean():+.4f} ± {diffs.std(ddof=1):.4f}`")
-    lines.append(f"- **Win / Tie / Loss (`+S5` vs `-S5`)**: `{wtl}` | **Wilcoxon $p$**: `{p_w:.4f}`")
+    lines.append(f"- **Win / Tie / Loss (`+S5` vs `-S5`)**: `{wtl}` | **Wilcoxon $p$**: {p_str}")
     lines.append(f"- **Per-fold `+S5` F1**: `{[round(float(x), 4) for x in f1_plus]}`")
     lines.append(f"- **Per-fold `-S5` F1**: `{[round(float(x), 4) for x in f1_no]}`\n")
 

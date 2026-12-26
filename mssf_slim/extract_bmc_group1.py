@@ -491,20 +491,24 @@ def main():
             m_arr = np.array([rec['by_fold'][k]['MacroF1'] for k in common_f], dtype=np.float64)
             diffs = m_arr - a_arr
             t_lo, t_hi, b_lo, b_hi = _paired_ci_95(diffs)
-            p_val = _paired_wilcoxon_p(m_arr, a_arr)
-            wtl = _win_tie_loss_str(m_arr, a_arr)
+            p_val = _paired_wilcoxon_p(diffs.tolist())
+            wtl = _win_tie_loss_str(a_arr.tolist(), m_arr.tolist())
             fam_rows.append((sp, m, float(diffs.mean()), float(diffs.std(ddof=1)), t_lo, t_hi, b_lo, b_hi, wtl, p_val))
 
     if fam_rows:
-        p_adj_all = _holm_bonferroni_adjust([r[9] for r in fam_rows])
+        raw_p_map = {f"{r[0]}::{r[1]}": r[9] for r in fam_rows}
+        p_adj_map = _holm_bonferroni_adjust(raw_p_map)
         lines.append(f"*Family-wise Holm–Bonferroni across all {len(fam_rows)} ablation tests vs `slim_nodec` (Split B & A combined):*\n")
-        lines.append("| Split | Method vs `slim_nodec` | Paired $\\Delta$ F1 | 95% t-CI | 95% Bootstrap CI | W/T/L | Wilcoxon $p$ | Family $p_{\\text{Holm}}$ |")
+        lines.append("| Split | Method vs `slim_nodec` | Paired $\\Delta$ F1 | 95% t-CI | 95% Bootstrap CI | W/T/L (`m` vs `slim_nodec`) | Wilcoxon $p$ | Family $p_{\\text{Holm}}$ |")
         lines.append("|---|---|---:|---|---|---|---:|---:|")
-        for r, ph in zip(fam_rows, p_adj_all):
+        for r in fam_rows:
             sp, m, dm, ds, tlo, thi, blo, bhi, wtl, pv = r
+            ph = p_adj_map.get(f"{sp}::{m}")
+            pv_s = f"`{pv:.4f}`" if pv is not None else "—"
+            ph_s = f"`{ph:.4f}`" if ph is not None else "—"
             lines.append(
                 f"| Split {sp} | `{m}` | {dm:+.4f} ± {ds:.4f} | `[{tlo:+.4f}, {thi:+.4f}]` | "
-                f"`[{blo:+.4f}, {bhi:+.4f}]` | `{wtl}` | `{pv:.4f}` | `{ph:.4f}` |"
+                f"`[{blo:+.4f}, {bhi:+.4f}]` | `{wtl}` | {pv_s} | {ph_s} |"
             )
         lines.append("")
 
