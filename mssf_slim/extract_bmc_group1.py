@@ -440,8 +440,8 @@ def main():
                 lst = by_alpha[a][cm_n]
                 if not lst:
                     continue
-                pc = np.array([x['pair_coverage'] for x in lst])
-                dc = np.array([x['drug_cov_mean'] for x in lst])
+                pc = np.array([x['empirical_coverage'] for x in lst])
+                dc = np.array([x['drug_coverage_mean'] for x in lst])
                 sz = np.array([x['avg_set_size'] for x in lst])
                 sg = np.array([x['singleton_rate'] for x in lst])
                 cg = np.array([x['contiguity_rate'] for x in lst])
@@ -461,7 +461,7 @@ def main():
                 continue
             cols = []
             for c in range(5):
-                arr = np.array([x[f'cov_c{c}'] for x in lst if f'cov_c{c}' in x and not np.isnan(x[f'cov_c{c}'])])
+                arr = np.array([x[f'coverage_c{c}'] for x in lst if f'coverage_c{c}' in x and not np.isnan(x[f'coverage_c{c}'])])
                 cols.append(f"{arr.mean():.4f} ± {arr.std():.4f}" if len(arr) else "—")
             lines.append(f"| `{cm_n}` | " + " | ".join(cols) + " |")
         lines.append("")

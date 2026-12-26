@@ -137,7 +137,7 @@ def train_one_split_c_fold(
 
     set_global_seed(fold_seed)
     fold_views = build_fold_views(fold_split, cfg)
-    soft_res = build_soft_targets(fold_split, fold_views, cfg, seed=fold_seed)
+    soft_res = build_soft_targets(fold_split, fold_views, cfg)
 
     set_global_seed(fold_seed)
     train_loader, valsel_loader, valcal_loader, test_loader = build_dataloaders(
@@ -257,17 +257,16 @@ def train_one_split_c_fold(
     mdir = os.path.join(results_dir, f'{exp_name}_C')
     os.makedirs(mdir, exist_ok=True)
     save_fold_predictions(
-        results_dir=results_dir,
-        method_name=exp_name,
-        split_type='C',
+        method_dir=mdir,
         fold=fold,
-        y_true_class_0_to_4=te_y,
-        y_pred_class_0_to_4=te_pred,
-        probs=te_p,
-        valcal_labels_0_to_4=vc_y,
-        valcal_probs=vc_p,
-        valsel_labels_0_to_4=vs_y,
-        valsel_probs=vs_p,
+        test_split=fold_split.test,
+        y_true_class=te_y,
+        y_pred_class=te_pred,
+        probs_5class=te_p,
+        valcal_true_class=vc_y,
+        valcal_probs_5class=vc_p,
+        valsel_true_class=vs_y,
+        valsel_probs_5class=vs_p,
     )
     summary = {
         'exp_name': exp_name,
